@@ -49,6 +49,7 @@ class SavedPlace {
 class BodyController extends ChangeNotifier {
   static const platform = MethodChannel('dolls.neon/body_platform');
   static const locationEvents = EventChannel('dolls.neon/location_events');
+  static const tunnelEvents = EventChannel('dolls.neon/tunnel_events');
   static const storage = FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
   );
@@ -62,12 +63,15 @@ class BodyController extends ChangeNotifier {
   bool reportingActive = false;
   bool? _wasInside;
   WebSocketChannel? _socket;
-  StreamSubscription? _socketSub, _locationSub;
+  StreamSubscription? _socketSub, _locationSub, _tunnelSub;
+  Timer? _geoRetry;
+  final Map<String, Map<String, dynamic>> _pendingGeo = {};
   NetworkProvision? _network;
   Map<String, dynamic>? _receipt;
   String? _coreId, _corePublicKey, _bodySeed, _wgPrivate, _wgPublic, _sessionId;
 
   Future<void> restore() async {
+    _tunnelSub ??= tunnelEvents.receiveBroadcastStream().listen(_onTunnelState);
     _bodySeed = await storage.read(key: 'body.ed25519.seed');
     _wgPrivate = await storage.read(key: 'body.wg.private');
     _wgPublic = await storage.read(key: 'body.wg.public');
@@ -76,6 +80,13 @@ class BodyController extends ChangeNotifier {
     final receipt = await storage.read(key: 'enrollment.receipt');
     final network = await storage.read(key: 'enrollment.network');
     final place = await storage.read(key: 'location.place');
+    final pendingGeo = await storage.read(key: 'location.pending');
+    if (pendingGeo != null) {
+      for (final item in jsonDecode(pendingGeo) as List) {
+        final frame = map(item);
+        _pendingGeo[frame['id'] as String] = frame;
+      }
+    }
     if (place != null) savedPlace = SavedPlace.fromJson(map(jsonDecode(place)));
     if (receipt != null && network != null) {
       _receipt = map(jsonDecode(receipt));
@@ -84,6 +95,11 @@ class BodyController extends ChangeNotifier {
       statusDetail = 'Paired';
       notifyListeners();
       await connect();
+    } else {
+      final pendingInvitation = await storage.read(
+        key: 'enrollment.pending.invitation',
+      );
+      if (pendingInvitation != null) await enroll(pendingInvitation);
     }
   }
 
@@ -137,10 +153,31 @@ class BodyController extends ChangeNotifier {
         _wgPrivate = keys['privateKey'] as String;
         _wgPublic = keys['publicKey'] as String;
       }
-      final requestId = _uuid.v4();
-      final nonce = List<int>.generate(32, (_) => Random.secure().nextInt(256));
+      final requestId =
+          await storage.read(key: 'enrollment.pending.request_id') ??
+          _uuid.v4();
+      final storedNonce = await storage.read(key: 'enrollment.pending.nonce');
+      final nonce = storedNonce == null
+          ? List<int>.generate(32, (_) => Random.secure().nextInt(256))
+          : rawUrlDecode(storedNonce);
       final invitationId = invitation['invitation_id'] as String;
       final secret = invitation['invitation_secret'] as String;
+      await storage.write(key: 'core.id', value: _coreId);
+      await storage.write(key: 'core.ed25519.public', value: _corePublicKey);
+      await storage.write(key: 'body.wg.private', value: _wgPrivate);
+      await storage.write(key: 'body.wg.public', value: _wgPublic);
+      await storage.write(
+        key: 'enrollment.pending.invitation',
+        value: invitationJson,
+      );
+      await storage.write(
+        key: 'enrollment.pending.request_id',
+        value: requestId,
+      );
+      await storage.write(
+        key: 'enrollment.pending.nonce',
+        value: rawUrl(nonce),
+      );
       final fields = [
         text(_coreId!),
         text(requestId),
@@ -180,7 +217,7 @@ class BodyController extends ChangeNotifier {
       final receipt = envelope['receipt'] == null
           ? envelope
           : map(envelope['receipt']);
-      final networkJson = map(envelope['network']);
+      final networkJson = map(envelope['network'] ?? receipt['network']);
       final network = NetworkProvision.fromJson(networkJson);
       final coreKey = SimplePublicKey(
         rawUrlDecode(_corePublicKey!),
@@ -199,7 +236,9 @@ class BodyController extends ChangeNotifier {
           text(receipt['issued_at'] as String),
         ],
       );
-      if (!ok || receipt['core_id'] != _coreId)
+      if (!ok ||
+          receipt['core_id'] != _coreId ||
+          receipt['request_id'] != requestId)
         throw StateError('Invalid Core enrollment receipt');
       final networkOk = await verifyTranscript(
         coreKey,
@@ -232,6 +271,9 @@ class BodyController extends ChangeNotifier {
       );
       _receipt = receipt;
       _network = network;
+      await storage.delete(key: 'enrollment.pending.invitation');
+      await storage.delete(key: 'enrollment.pending.request_id');
+      await storage.delete(key: 'enrollment.pending.nonce');
       state = LinkState.paired;
       statusDetail = 'Paired';
       await connect();
@@ -251,6 +293,12 @@ class BodyController extends ChangeNotifier {
     state = LinkState.tunnelUp;
     statusDetail = 'Tunnel up';
     notifyListeners();
+    await _openDollLink();
+  }
+
+  Future<void> _openDollLink() async {
+    final n = _network!;
+    if (_socket != null) return;
     if (n.dollLinkPort <= 0)
       throw StateError('Missing provisioned Doll Link overlay port');
     final host = n.coreAddress.contains(':')
@@ -371,6 +419,7 @@ class BodyController extends ChangeNotifier {
           'id': _uuid.v4(),
           'payload': {},
         });
+        _flushGeo();
       case 'session.result':
         final sessionPayload = map(frame['payload']);
         if (sessionPayload['status'] != 'ok') return;
@@ -411,6 +460,12 @@ class BodyController extends ChangeNotifier {
         notifyListeners();
       case 'execution.request':
         unawaited(_handleExecution(frame));
+      case 'body.sensor.ack':
+        final observationID = frame['observation_id'] as String?;
+        if (observationID != null) {
+          _pendingGeo.remove(observationID);
+          await _savePendingGeo();
+        }
     }
   }
 
@@ -437,6 +492,9 @@ class BodyController extends ChangeNotifier {
         status = 'unsupported';
         result = {};
       }
+    } on PlatformException catch (error) {
+      status = error.code.contains('permission') ? 'denied' : 'unavailable';
+      result = {};
     } catch (_) {
       status = 'failed';
       result = {};
@@ -446,6 +504,7 @@ class BodyController extends ChangeNotifier {
       'id': _uuid.v4(),
       'timestamp': DateTime.now().toUtc().toIso8601String(),
       'body_id': _receipt!['body_id'],
+      if (request['doll_id'] != null) 'doll_id': request['doll_id'],
       'correlation_id': request['id'],
       'payload': {
         'execution_id': payload['execution_id'],
@@ -492,6 +551,7 @@ class BodyController extends ChangeNotifier {
       key: 'location.place',
       value: jsonEncode(savedPlace!.toJson()),
     );
+    if (state == LinkState.coreAuthenticated) _advertiseCapabilities();
     notifyListeners();
   }
 
@@ -517,13 +577,14 @@ class BodyController extends ChangeNotifier {
     final distance = _distanceMeters(lat, lon, p.latitude, p.longitude);
     final inside = distance <= p.radiusMeters;
     if (_wasInside != null && inside != _wasInside) {
-      _send({
+      final eventID = _uuid.v4();
+      final frame = <String, dynamic>{
         'version': 1,
         'type': 'body.sensor.observation',
-        'id': _uuid.v4(),
+        'id': eventID,
         'body_id': _receipt!['body_id'],
         'sensor': 'location.place',
-        'deduplication_id': _uuid.v4(),
+        'deduplication_id': eventID,
         'payload': {
           'place_id': p.id,
           'place_name': p.name,
@@ -537,7 +598,11 @@ class BodyController extends ChangeNotifier {
             'longitude': p.longitude,
           },
         },
-      });
+      };
+      _pendingGeo[eventID] = frame;
+      unawaited(_savePendingGeo());
+      _send(frame);
+      _scheduleGeoRetry();
     }
     _wasInside = inside;
   }
@@ -552,6 +617,61 @@ class BodyController extends ChangeNotifier {
         sin(dp / 2) * sin(dp / 2) +
         cos(p1) * cos(p2) * sin(dl / 2) * sin(dl / 2);
     return r * 2 * atan2(sqrt(h), sqrt(1 - h));
+  }
+
+  void _advertiseCapabilities() => _send({
+    'type': 'body.capabilities',
+    'id': _uuid.v4(),
+    'timestamp': DateTime.now().toUtc().toIso8601String(),
+    'body_id': _receipt!['body_id'],
+    'payload': {
+      'capabilities': [
+        {
+          'id': 'location.current',
+          'operations': ['read'],
+          'available': true,
+        },
+        {
+          'id': 'location.place',
+          'operations': ['set_reporting'],
+          'available': savedPlace != null,
+        },
+      ],
+    },
+  });
+
+  Future<void> _savePendingGeo() => storage.write(
+    key: 'location.pending',
+    value: jsonEncode(_pendingGeo.values.toList()),
+  );
+  void _flushGeo() {
+    for (final frame in _pendingGeo.values) {
+      _send(frame);
+    }
+    _scheduleGeoRetry();
+  }
+
+  void _scheduleGeoRetry() {
+    _geoRetry?.cancel();
+    if (_pendingGeo.isNotEmpty)
+      _geoRetry = Timer(const Duration(seconds: 15), _flushGeo);
+  }
+
+  Future<void> _onTunnelState(dynamic value) async {
+    if (value == 'down' && _receipt != null) {
+      await _socketSub?.cancel();
+      await _socket?.sink.close();
+      _socket = null;
+      _sessionId = null;
+      state = LinkState.paired;
+      statusDetail = 'Tunnel offline';
+      notifyListeners();
+    } else if (value == 'up' && _receipt != null && _socket == null) {
+      state = LinkState.tunnelUp;
+      statusDetail = 'Tunnel up';
+      notifyListeners();
+      await _openDollLink();
+    }
   }
 
   void _send(Map<String, dynamic> value) {
