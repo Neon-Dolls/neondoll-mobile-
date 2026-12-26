@@ -48,4 +48,47 @@ void main() {
       throwsFormatException,
     );
   });
+
+  test('pending enrollment rejects a changed discovery signing key', () {
+    final pending = PendingEnrollmentRecovery(
+      invitationJson: '{}',
+      requestId: 'request-1',
+      bodyNonce: 'nonce',
+      coreId: 'core-1',
+      corePublicKey: 'trusted-key',
+      bodySeed: 'seed',
+      wgPrivateKey: 'wg-private',
+      wgPublicKey: 'wg-public',
+    );
+    expect(
+      () => pending.requireDiscoveredIdentity({
+        'core_id': 'core-1',
+        'public_key': 'changed-key',
+      }),
+      throwsStateError,
+    );
+  });
+
+  test('pending enrollment rejects a mismatched Body fingerprint', () async {
+    final pair = await Ed25519().newKeyPair();
+    final publicKey = await pair.extractPublicKey();
+    final pending = PendingEnrollmentRecovery(
+      invitationJson: '{}',
+      requestId: 'request-1',
+      bodyNonce: 'nonce',
+      coreId: 'core-1',
+      corePublicKey: 'trusted-key',
+      bodySeed: 'seed',
+      wgPrivateKey: 'wg-private',
+      wgPublicKey: 'wg-public',
+    );
+    expect(
+      pending.requireReceiptBinding({
+        'request_id': 'request-1',
+        'core_id': 'core-1',
+        'body_public_key_fingerprint': '00',
+      }, publicKey),
+      throwsStateError,
+    );
+  });
 }

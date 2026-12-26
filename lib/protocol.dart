@@ -52,6 +52,82 @@ List<int> text(String value) => utf8.encode(value);
 Map<String, dynamic> map(Object? value) =>
     Map<String, dynamic>.from(value! as Map);
 
+Future<String> bodyKeyFingerprint(SimplePublicKey key) async {
+  final digest = await Sha256().hash(key.bytes);
+  return digest.bytes
+      .map((value) => value.toRadixString(16).padLeft(2, '0'))
+      .join();
+}
+
+class PendingEnrollmentRecovery {
+  const PendingEnrollmentRecovery({
+    required this.invitationJson,
+    required this.requestId,
+    required this.bodyNonce,
+    required this.coreId,
+    required this.corePublicKey,
+    required this.bodySeed,
+    required this.wgPrivateKey,
+    required this.wgPublicKey,
+  });
+
+  final String invitationJson;
+  final String requestId;
+  final String bodyNonce;
+  final String coreId;
+  final String corePublicKey;
+  final String bodySeed;
+  final String wgPrivateKey;
+  final String wgPublicKey;
+
+  factory PendingEnrollmentRecovery.fromJson(Map<String, dynamic> value) =>
+      PendingEnrollmentRecovery(
+        invitationJson: value['invitation_json'] as String,
+        requestId: value['request_id'] as String,
+        bodyNonce: value['body_nonce'] as String,
+        coreId: value['core_id'] as String,
+        corePublicKey: value['core_public_key'] as String,
+        bodySeed: value['body_seed'] as String,
+        wgPrivateKey: value['wg_private_key'] as String,
+        wgPublicKey: value['wg_public_key'] as String,
+      );
+
+  Map<String, dynamic> toJson() => {
+    'invitation_json': invitationJson,
+    'request_id': requestId,
+    'body_nonce': bodyNonce,
+    'core_id': coreId,
+    'core_public_key': corePublicKey,
+    'body_seed': bodySeed,
+    'wg_private_key': wgPrivateKey,
+    'wg_public_key': wgPublicKey,
+  };
+
+  void requireDiscoveredIdentity(Map<String, dynamic> identity) {
+    if (identity['core_id'] != coreId ||
+        identity['public_key'] != corePublicKey) {
+      throw StateError(
+        'Core discovery identity changed during enrollment recovery',
+      );
+    }
+  }
+
+  Future<void> requireReceiptBinding(
+    Map<String, dynamic> receipt,
+    SimplePublicKey bodyPublicKey,
+  ) async {
+    if (receipt['request_id'] != requestId || receipt['core_id'] != coreId) {
+      throw StateError(
+        'Enrollment receipt is not bound to the pending request',
+      );
+    }
+    if (receipt['body_public_key_fingerprint'] !=
+        await bodyKeyFingerprint(bodyPublicKey)) {
+      throw StateError('Enrollment receipt Body key fingerprint mismatch');
+    }
+  }
+}
+
 class NetworkProvision {
   NetworkProvision({
     required this.bodyAddress,

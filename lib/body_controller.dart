@@ -65,6 +65,11 @@ class BodyController extends ChangeNotifier {
   WebSocketChannel? _socket;
   StreamSubscription? _socketSub, _locationSub, _tunnelSub;
   Timer? _geoRetry;
+  Timer? _reconnectTimer;
+  bool _dialing = false;
+  bool _tunnelIsUp = false;
+  bool _explicitDisconnect = false;
+  int _reconnectAttempt = 0;
   final Map<String, Map<String, dynamic>> _pendingGeo = {};
   NetworkProvision? _network;
   Map<String, dynamic>? _receipt;
@@ -72,11 +77,22 @@ class BodyController extends ChangeNotifier {
 
   Future<void> restore() async {
     _tunnelSub ??= tunnelEvents.receiveBroadcastStream().listen(_onTunnelState);
-    _bodySeed = await storage.read(key: 'body.ed25519.seed');
-    _wgPrivate = await storage.read(key: 'body.wg.private');
-    _wgPublic = await storage.read(key: 'body.wg.public');
-    _coreId = await storage.read(key: 'core.id');
-    _corePublicKey = await storage.read(key: 'core.ed25519.public');
+    final pendingRaw = await storage.read(key: 'enrollment.pending');
+    final pending = pendingRaw == null
+        ? null
+        : PendingEnrollmentRecovery.fromJson(map(jsonDecode(pendingRaw)));
+    if (pending != null) {
+      _coreId = pending.coreId;
+      _corePublicKey = pending.corePublicKey;
+      _bodySeed = pending.bodySeed;
+      _wgPrivate = pending.wgPrivateKey;
+      _wgPublic = pending.wgPublicKey;
+    }
+    _bodySeed ??= await storage.read(key: 'body.ed25519.seed');
+    _wgPrivate ??= await storage.read(key: 'body.wg.private');
+    _wgPublic ??= await storage.read(key: 'body.wg.public');
+    _coreId ??= await storage.read(key: 'core.id');
+    _corePublicKey ??= await storage.read(key: 'core.ed25519.public');
     final receipt = await storage.read(key: 'enrollment.receipt');
     final network = await storage.read(key: 'enrollment.network');
     final place = await storage.read(key: 'location.place');
@@ -96,10 +112,7 @@ class BodyController extends ChangeNotifier {
       notifyListeners();
       await connect();
     } else {
-      final pendingInvitation = await storage.read(
-        key: 'enrollment.pending.invitation',
-      );
-      if (pendingInvitation != null) await enroll(pendingInvitation);
+      if (pending != null) await enroll(pending.invitationJson);
     }
   }
 
@@ -142,41 +155,56 @@ class BodyController extends ChangeNotifier {
       final advertisedCoreId = invitation['core_id'] as String?;
       if (advertisedCoreId != null && advertisedCoreId != identity['core_id'])
         throw StateError('Invitation Core identity mismatch');
-      _coreId = identity['core_id'] as String;
-      _corePublicKey = identity['public_key'] as String;
+      final pendingRaw = await storage.read(key: 'enrollment.pending');
+      var pending = pendingRaw == null
+          ? null
+          : PendingEnrollmentRecovery.fromJson(map(jsonDecode(pendingRaw)));
+      if (pending != null) {
+        pending.requireDiscoveredIdentity(identity);
+        if (pending.invitationJson != invitationJson) {
+          throw StateError(
+            'A different invitation cannot replace pending enrollment',
+          );
+        }
+        _coreId = pending.coreId;
+        _corePublicKey = pending.corePublicKey;
+        _bodySeed = pending.bodySeed;
+        _wgPrivate = pending.wgPrivateKey;
+        _wgPublic = pending.wgPublicKey;
+      } else {
+        _coreId = identity['core_id'] as String;
+        _corePublicKey = identity['public_key'] as String;
+      }
       final bodyKey = await _bodyKey();
       final bodyPublic = await bodyKey.extractPublicKey();
-      if (_wgPrivate == null) {
+      if (_wgPrivate == null || _wgPublic == null) {
         final keys = Map<String, dynamic>.from(
           await platform.invokeMethod('generateWireGuardKey') as Map,
         );
         _wgPrivate = keys['privateKey'] as String;
         _wgPublic = keys['publicKey'] as String;
       }
-      final requestId =
-          await storage.read(key: 'enrollment.pending.request_id') ??
-          _uuid.v4();
-      final storedNonce = await storage.read(key: 'enrollment.pending.nonce');
-      final nonce = storedNonce == null
+      final requestId = pending?.requestId ?? _uuid.v4();
+      final nonce = pending == null
           ? List<int>.generate(32, (_) => Random.secure().nextInt(256))
-          : rawUrlDecode(storedNonce);
+          : rawUrlDecode(pending.bodyNonce);
       final invitationId = invitation['invitation_id'] as String;
       final secret = invitation['invitation_secret'] as String;
-      await storage.write(key: 'core.id', value: _coreId);
-      await storage.write(key: 'core.ed25519.public', value: _corePublicKey);
-      await storage.write(key: 'body.wg.private', value: _wgPrivate);
-      await storage.write(key: 'body.wg.public', value: _wgPublic);
-      await storage.write(
-        key: 'enrollment.pending.invitation',
-        value: invitationJson,
+      pending ??= PendingEnrollmentRecovery(
+        invitationJson: invitationJson,
+        requestId: requestId,
+        bodyNonce: rawUrl(nonce),
+        coreId: _coreId!,
+        corePublicKey: _corePublicKey!,
+        bodySeed: _bodySeed!,
+        wgPrivateKey: _wgPrivate!,
+        wgPublicKey: _wgPublic!,
       );
+      // One encrypted record is the recovery authority. It is durable before
+      // redemption so a committed-but-lost response replays identical proof.
       await storage.write(
-        key: 'enrollment.pending.request_id',
-        value: requestId,
-      );
-      await storage.write(
-        key: 'enrollment.pending.nonce',
-        value: rawUrl(nonce),
+        key: 'enrollment.pending',
+        value: jsonEncode(pending.toJson()),
       );
       final fields = [
         text(_coreId!),
@@ -240,6 +268,7 @@ class BodyController extends ChangeNotifier {
           receipt['core_id'] != _coreId ||
           receipt['request_id'] != requestId)
         throw StateError('Invalid Core enrollment receipt');
+      await pending.requireReceiptBinding(receipt, bodyPublic);
       final networkOk = await verifyTranscript(
         coreKey,
         network.signature,
@@ -271,9 +300,7 @@ class BodyController extends ChangeNotifier {
       );
       _receipt = receipt;
       _network = network;
-      await storage.delete(key: 'enrollment.pending.invitation');
-      await storage.delete(key: 'enrollment.pending.request_id');
-      await storage.delete(key: 'enrollment.pending.nonce');
+      await storage.delete(key: 'enrollment.pending');
       state = LinkState.paired;
       statusDetail = 'Paired';
       await connect();
@@ -286,10 +313,14 @@ class BodyController extends ChangeNotifier {
   Future<void> connect() async {
     final n = _network;
     if (n == null || _wgPrivate == null) return;
-    await disconnect(keepPaired: true);
+    _explicitDisconnect = false;
+    _tunnelIsUp = false;
+    await _cancelReconnectAndCloseSocket();
+    await platform.invokeMethod('tunnelDown').catchError((_) => null);
     final config =
         '[Interface]\nPrivateKey = $_wgPrivate\nAddress = ${n.bodyAddress}\n\n[Peer]\nPublicKey = ${n.coreWgPublicKey}\nEndpoint = ${n.coreUdpEndpoint}\nAllowedIPs = ${n.allowedIps.join(', ')}\nPersistentKeepalive = 25\n';
     await platform.invokeMethod('tunnelUp', {'config': config});
+    _tunnelIsUp = true;
     state = LinkState.tunnelUp;
     statusDetail = 'Tunnel up';
     notifyListeners();
@@ -298,33 +329,47 @@ class BodyController extends ChangeNotifier {
 
   Future<void> _openDollLink() async {
     final n = _network!;
-    if (_socket != null) return;
+    if (_socket != null || _dialing || !_tunnelIsUp || _explicitDisconnect) {
+      return;
+    }
+    _dialing = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     if (n.dollLinkPort <= 0)
       throw StateError('Missing provisioned Doll Link overlay port');
     final host = n.coreAddress.contains(':')
         ? '[${n.coreAddress}]'
         : n.coreAddress;
-    final socket = WebSocketChannel.connect(
-      Uri.parse('ws://$host:${n.dollLinkPort}/ws'),
-    );
-    _socket = socket;
-    _socketSub = socket.stream.listen(
-      _onFrame,
-      onError: (_) => _linkLost(),
-      onDone: _linkLost,
-    );
-    final nonce = rawUrl(
-      List<int>.generate(32, (_) => Random.secure().nextInt(256)),
-    );
-    socket.sink.add(
-      jsonEncode({
-        'version': 1,
-        'type': 'body.auth.hello',
-        'body_id': _receipt!['body_id'],
-        'body_nonce': nonce,
-        'algorithms': ['Ed25519'],
-      }),
-    );
+    try {
+      final socket = WebSocketChannel.connect(
+        Uri.parse('ws://$host:${n.dollLinkPort}/ws'),
+      );
+      _socket = socket;
+      _socketSub = socket.stream.listen(
+        _onFrame,
+        onError: (_) => unawaited(_linkLost(socket)),
+        onDone: () => unawaited(_linkLost(socket)),
+      );
+      await socket.ready;
+      if (_socket != socket || !_tunnelIsUp || _explicitDisconnect) return;
+      _reconnectAttempt = 0;
+      final nonce = rawUrl(
+        List<int>.generate(32, (_) => Random.secure().nextInt(256)),
+      );
+      socket.sink.add(
+        jsonEncode({
+          'version': 1,
+          'type': 'body.auth.hello',
+          'body_id': _receipt!['body_id'],
+          'body_nonce': nonce,
+          'algorithms': ['Ed25519'],
+        }),
+      );
+    } catch (_) {
+      await _linkLost(_socket);
+    } finally {
+      _dialing = false;
+    }
   }
 
   Future<void> _onFrame(dynamic raw) async {
@@ -462,7 +507,10 @@ class BodyController extends ChangeNotifier {
         unawaited(_handleExecution(frame));
       case 'body.sensor.ack':
         final observationID = frame['observation_id'] as String?;
-        if (observationID != null) {
+        final ackStatus = frame['status'] as String?;
+        if (observationID != null &&
+            _pendingGeo.containsKey(observationID) &&
+            (ackStatus == 'accepted' || ackStatus == 'duplicate')) {
           _pendingGeo.remove(observationID);
           await _savePendingGeo();
         }
@@ -600,9 +648,7 @@ class BodyController extends ChangeNotifier {
         },
       };
       _pendingGeo[eventID] = frame;
-      unawaited(_savePendingGeo());
-      _send(frame);
-      _scheduleGeoRetry();
+      unawaited(_persistThenSendGeo(frame));
     }
     _wasInside = inside;
   }
@@ -644,6 +690,12 @@ class BodyController extends ChangeNotifier {
     key: 'location.pending',
     value: jsonEncode(_pendingGeo.values.toList()),
   );
+  Future<void> _persistThenSendGeo(Map<String, dynamic> frame) async {
+    await _savePendingGeo();
+    _send(frame);
+    _scheduleGeoRetry();
+  }
+
   void _flushGeo() {
     for (final frame in _pendingGeo.values) {
       _send(frame);
@@ -659,14 +711,15 @@ class BodyController extends ChangeNotifier {
 
   Future<void> _onTunnelState(dynamic value) async {
     if (value == 'down' && _receipt != null) {
-      await _socketSub?.cancel();
-      await _socket?.sink.close();
-      _socket = null;
+      _tunnelIsUp = false;
+      await _cancelReconnectAndCloseSocket();
       _sessionId = null;
       state = LinkState.paired;
       statusDetail = 'Tunnel offline';
       notifyListeners();
     } else if (value == 'up' && _receipt != null && _socket == null) {
+      _tunnelIsUp = true;
+      _explicitDisconnect = false;
       state = LinkState.tunnelUp;
       statusDetail = 'Tunnel up';
       notifyListeners();
@@ -682,20 +735,47 @@ class BodyController extends ChangeNotifier {
       _socket?.sink.add(jsonEncode(value));
   }
 
-  void _linkLost() {
+  Future<void> _linkLost(WebSocketChannel? failedSocket) async {
+    if (failedSocket == null || _socket != failedSocket) return;
+    final oldSocket = _socket;
     _socket = null;
+    await _socketSub?.cancel();
+    _socketSub = null;
+    await oldSocket?.sink.close();
     _sessionId = null;
     if (_receipt != null) {
-      state = LinkState.paired;
+      state = _tunnelIsUp ? LinkState.tunnelUp : LinkState.paired;
       statusDetail = 'Doll Link offline';
       notifyListeners();
     }
+    _scheduleReconnect();
+  }
+
+  void _scheduleReconnect() {
+    if (!_tunnelIsUp || _explicitDisconnect || _reconnectTimer != null) return;
+    const delays = [1, 2, 4, 8, 15, 30];
+    final delay = delays[min(_reconnectAttempt, delays.length - 1)];
+    _reconnectAttempt++;
+    _reconnectTimer = Timer(Duration(seconds: delay), () {
+      _reconnectTimer = null;
+      unawaited(_openDollLink());
+    });
+  }
+
+  Future<void> _cancelReconnectAndCloseSocket() async {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    await _socketSub?.cancel();
+    _socketSub = null;
+    final socket = _socket;
+    _socket = null;
+    await socket?.sink.close();
   }
 
   Future<void> disconnect({bool keepPaired = true}) async {
-    await _socketSub?.cancel();
-    await _socket?.sink.close();
-    _socket = null;
+    _explicitDisconnect = true;
+    _tunnelIsUp = false;
+    await _cancelReconnectAndCloseSocket();
     _sessionId = null;
     await platform.invokeMethod('tunnelDown').catchError((_) => null);
     if (keepPaired && _receipt != null) {
