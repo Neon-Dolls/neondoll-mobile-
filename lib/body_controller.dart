@@ -73,7 +73,13 @@ class BodyController extends ChangeNotifier {
   final Map<String, Map<String, dynamic>> _pendingGeo = {};
   NetworkProvision? _network;
   Map<String, dynamic>? _receipt;
-  String? _coreId, _corePublicKey, _bodySeed, _wgPrivate, _wgPublic, _sessionId;
+  String? _coreId,
+      _corePublicKey,
+      _bodySeed,
+      _wgPrivate,
+      _wgPublic,
+      _sessionId,
+      _dollId;
 
   Future<void> restore() async {
     _tunnelSub ??= tunnelEvents.receiveBroadcastStream().listen(_onTunnelState);
@@ -468,6 +474,10 @@ class BodyController extends ChangeNotifier {
       case 'session.result':
         final sessionPayload = map(frame['payload']);
         if (sessionPayload['status'] != 'ok') return;
+        final resolvedDollId = sessionPayload['doll_id'] as String?;
+        if (resolvedDollId != null && resolvedDollId.isNotEmpty) {
+          _dollId = resolvedDollId;
+        }
         if (sessionPayload['operation'] == 'session.list') {
           final sessions = (sessionPayload['sessions'] as List? ?? const [])
               .map((value) => map(value))
@@ -565,23 +575,21 @@ class BodyController extends ChangeNotifier {
   Future<void> sendChat(String value) async {
     if (state != LinkState.coreAuthenticated ||
         value.trim().isEmpty ||
-        _sessionId == null)
+        _sessionId == null ||
+        _dollId == null)
       return;
     final id = _uuid.v4();
     messages.add(ChatLine(value.trim(), true));
     notifyListeners();
-    _send({
-      'version': 1,
-      'type': 'interaction',
-      'session_id': _sessionId,
-      'event': {
-        'id': id,
-        'type': 'message',
-        'timestamp': DateTime.now().toUtc().toIso8601String(),
-        'source': 'body',
-        'payload': {'text': value.trim()},
-      },
-    });
+    _send(
+      mobileChatInteraction(
+        sessionId: _sessionId!,
+        eventId: id,
+        dollId: _dollId!,
+        textValue: value.trim(),
+        timestamp: DateTime.now(),
+      ),
+    );
   }
 
   Future<void> savePlace(String name, double radius) async {

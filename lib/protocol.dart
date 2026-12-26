@@ -52,6 +52,26 @@ List<int> text(String value) => utf8.encode(value);
 Map<String, dynamic> map(Object? value) =>
     Map<String, dynamic>.from(value! as Map);
 
+Map<String, dynamic> mobileChatInteraction({
+  required String sessionId,
+  required String eventId,
+  required String dollId,
+  required String textValue,
+  required DateTime timestamp,
+}) => {
+  'version': 1,
+  'type': 'interaction',
+  'session_id': sessionId,
+  'event': {
+    'id': eventId,
+    'type': 'message',
+    'timestamp': timestamp.toUtc().toIso8601String(),
+    'source': 'body',
+    'doll_id': dollId,
+    'payload': {'text': textValue},
+  },
+};
+
 Future<String> bodyKeyFingerprint(SimplePublicKey key) async {
   final digest = await Sha256().hash(key.bytes);
   return digest.bytes

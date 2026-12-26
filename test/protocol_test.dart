@@ -91,4 +91,18 @@ void main() {
       throwsStateError,
     );
   });
+
+  test('Mobile chat interaction carries the Core-resolved Doll ID', () {
+    final frame = mobileChatInteraction(
+      sessionId: 'session-1',
+      eventId: 'event-1',
+      dollId: 'doll-actual',
+      textValue: 'Where am I?',
+      timestamp: DateTime.utc(2026, 12, 26, 12),
+    );
+    final event = map(frame['event']);
+    expect(frame['type'], 'interaction');
+    expect(event['doll_id'], 'doll-actual');
+    expect(map(event['payload'])['text'], 'Where am I?');
+  });
 }
